@@ -73,6 +73,11 @@ SUBDIRS := lib cli manager bpf logger t benchmarks
 
 .PHONY: $(SUBDIRS) prepare_dirs
 
+# Otherwise a failing recipe (e.g. bpftool missing) leaves behind a truncated
+# target file that make treats as up to date on the next run, masking the
+# real error behind unrelated compile failures.
+.DELETE_ON_ERROR:
+
 build: $(SUBDIRS)
 
 prepare_dirs:
@@ -88,6 +93,10 @@ manager: lib | prepare_dirs
 	@$(MAKE) -C $@ build
 
 $(BUILD_INCLUDE)/vmlinux.h: | prepare_dirs
+	@command -v bpftool >/dev/null || { \
+		echo "error: bpftool not found; install it (e.g. 'apt install bpftool' on Debian, or a 'linux-tools-<kernel version>' package on Ubuntu)" >&2; \
+		exit 1; \
+	}
 	bpftool btf dump file /sys/kernel/btf/vmlinux format c > $@
 
 bpf: $(BUILD_INCLUDE)/vmlinux.h | prepare_dirs
