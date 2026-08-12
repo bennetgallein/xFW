@@ -625,14 +625,27 @@ check_requirements()
 		fi
 	done
 
-	local kernel_ver glibc_ver ubuntu_ver
+	local kernel_ver glibc_ver
 	kernel_ver=$(uname -r)
 	glibc_ver=$(ldd --version | awk '/ldd/{print $NF}')
-	ubuntu_ver=$(grep DISTRIB_RELEASE /etc/lsb-release | cut -f2 -d'=')
 
 	check_version "$kernel_ver" 6.8 "Kernel"
 	check_version "$glibc_ver" 2.38 "Glibc"
-	check_version "$ubuntu_ver" 24 "Ubuntu"
+
+	if [ -r /etc/os-release ]; then
+		. /etc/os-release
+		case "$ID" in
+			ubuntu)
+				check_version "${VERSION_ID%%.*}" 24 "Ubuntu"
+				;;
+			debian)
+				check_version "${VERSION_ID%%.*}" 12 "Debian"
+				;;
+			*)
+				echo "WARNING: unverified distribution '${PRETTY_NAME:-$ID}'; only checking kernel, glibc, and libbpf1" >&2
+				;;
+		esac
+	fi
 
 	if ! dpkg-query -s libbpf1 >/dev/null 2>&1; then
 		echo "ERROR: libbpf1 package is missing" >&2
