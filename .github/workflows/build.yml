@@ -50,6 +50,14 @@ jobs:
         with:
           submodules: false
 
+      - name: Mark workspace as a safe git directory
+        # actions/checkout registers this under a temporarily-overridden
+        # $HOME for its own internal git calls; in container jobs that
+        # registration doesn't reliably carry over to the next step's shell,
+        # so later git commands can fail against the very repo it just
+        # checked out. Register it again ourselves to be sure.
+        run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+
       - name: Checkout submodules over HTTPS
         run: |
           git config submodule.fw.url https://github.com/tempesta-tech/tempesta.git
@@ -65,6 +73,30 @@ jobs:
               libmaxminddb-dev libbpf-dev libbpf-tools libgtest-dev \
               libxxhash-dev libbenchmark-dev debhelper dpkg-dev fakeroot \
               ${{ matrix.bpf_pkgs }}
+
+      - name: Work around Ubuntu's kernel-flavor bpftool dispatcher bug
+        # linux-tools-common's /usr/sbin/bpftool is a dispatcher that looks
+        # for a per-kernel binary keyed by the exact `uname -r` string; on
+        # GitHub's Azure-flavored runner kernels that lookup doesn't match
+        # how linux-tools-$(uname -r) actually lays out its files, so the
+        # dispatcher reports "bpftool not found" even though it is. Find
+        # whatever binary really got installed and put it ahead on PATH.
+        if: matrix.name == 'Ubuntu 24.04'
+        run: |
+          real_bpftool=""
+          for d in /usr/lib/linux-tools-*; do
+            if [ -x "$d/bpftool" ]; then
+              real_bpftool="$d/bpftool"
+              break
+            fi
+          done
+          if [ -z "$real_bpftool" ]; then
+            echo "error: linux-tools-$(uname -r) did not install a usable bpftool binary" >&2
+            exit 1
+          fi
+          echo "Using $real_bpftool"
+          sudo ln -sf "$real_bpftool" /usr/local/bin/bpftool
+          echo "/usr/local/bin" >> "$GITHUB_PATH"
 
       - name: Build
         run: make -j"$(nproc)"
