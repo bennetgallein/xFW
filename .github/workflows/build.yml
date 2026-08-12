@@ -7,10 +7,44 @@ on:
   workflow_dispatch:
 
 jobs:
-  build-ubuntu:
-    name: Build (Ubuntu 24.04)
-    runs-on: ubuntu-24.04
+  build:
+    name: Build (${{ matrix.name }})
+    runs-on: ${{ matrix.runs_on }}
+    container: ${{ matrix.container }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Ubuntu 24.04
+            runs_on: ubuntu-24.04
+            container: ""
+            sudo: sudo
+            # GitHub-hosted runners run a custom kernel flavor (e.g. -azure),
+            # so the linux-tools-generic meta-package doesn't match it; the
+            # exact per-kernel package always does.
+            bpf_pkgs: 'linux-tools-common "linux-tools-$(uname -r)" "linux-cloud-tools-$(uname -r)"'
+          - name: Debian 12
+            runs_on: ubuntu-latest
+            container:
+              image: debian:12
+              # Loading BPF programs (bpf() syscall) needs CAP_SYS_ADMIN/CAP_BPF,
+              # which default container capabilities don't grant.
+              options: --privileged
+            sudo: ""
+            bpf_pkgs: bpftool
+          - name: Debian 13
+            runs_on: ubuntu-latest
+            container:
+              image: debian:13
+              options: --privileged
+            sudo: ""
+            bpf_pkgs: bpftool
     steps:
+      - name: Install git (container images lack it; harmless no-op on the native runner)
+        run: |
+          ${{ matrix.sudo }} apt-get update
+          ${{ matrix.sudo }} apt-get install -y --no-install-recommends git ca-certificates
+
       - name: Checkout
         uses: actions/checkout@v4
         with:
@@ -23,17 +57,42 @@ jobs:
 
       - name: Install build dependencies
         run: |
-          sudo apt-get update
-          sudo apt-get install -y git curl cmake make g++ pkgconf jq xdp-tools \
+          ${{ matrix.sudo }} apt-get update
+          ${{ matrix.sudo }} apt-get install -y --no-install-recommends curl cmake make g++ pkgconf jq xdp-tools \
               clang-19 clang-tools-19 clang-tidy-19 clang-format-19 \
               libboost-all-dev flatbuffers-compiler libflatbuffers-dev \
               libprotobuf-dev libgrpc++-dev libfmt-dev libspdlog-dev \
               libmaxminddb-dev libbpf-dev libbpf-tools libgtest-dev \
-              libxxhash-dev libbenchmark-dev linux-tools-common \
-              linux-tools-generic linux-cloud-tools-generic
+              libxxhash-dev libbenchmark-dev debhelper dpkg-dev fakeroot \
+              ${{ matrix.bpf_pkgs }}
 
       - name: Build
         run: make -j"$(nproc)"
 
       - name: Run unit tests
         run: make test
+
+      - name: Verify BPF programs pass the verifier
+        run: |
+          ulimit -l unlimited || true
+          for obj in bpf/BUILD/xdp.o bpf/BUILD/tc.o; do
+            echo "== Loading $obj =="
+            pin="/sys/fs/bpf/ci_$(basename "$obj" .o)"
+            ${{ matrix.sudo }} bpftool prog load "$obj" "$pin"
+            ${{ matrix.sudo }} bpftool prog show pinned "$pin"
+            ${{ matrix.sudo }} rm -f "$pin"
+          done
+
+      - name: Build Debian package
+        run: ./pkg/build.sh
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: xfw-${{ matrix.name }}
+          path: |
+            tempesta-xfw*.deb
+            BUILD/bin
+            BUILD/sbin
+            bpf/BUILD/*.o
+          if-no-files-found: warn
