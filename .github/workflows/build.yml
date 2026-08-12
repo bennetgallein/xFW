@@ -1,0 +1,39 @@
+name: Build
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  build-ubuntu:
+    name: Build (Ubuntu 24.04)
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          submodules: false
+
+      - name: Checkout submodules over HTTPS
+        run: |
+          git config submodule.fw.url https://github.com/tempesta-tech/tempesta.git
+          git submodule update --init --recursive
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y git curl cmake make g++ pkgconf jq xdp-tools \
+              clang-19 clang-tools-19 clang-tidy-19 clang-format-19 \
+              libboost-all-dev flatbuffers-compiler libflatbuffers-dev \
+              libprotobuf-dev libgrpc++-dev libfmt-dev libspdlog-dev \
+              libmaxminddb-dev libbpf-dev libbpf-tools libgtest-dev \
+              libxxhash-dev libbenchmark-dev linux-tools-common \
+              linux-tools-generic linux-cloud-tools-generic
+
+      - name: Build
+        run: make -j"$(nproc)"
+
+      - name: Run unit tests
+        run: make test
