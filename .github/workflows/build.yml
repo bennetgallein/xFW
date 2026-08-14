@@ -18,6 +18,7 @@ name: build
 on:
   push:
     branches: [ main ]
+    tags: [ 'v*' ]
   pull_request:
   workflow_dispatch:
 
@@ -43,6 +44,17 @@ jobs:
         run: |
           chmod +x ci/build-deb.sh
           ./ci/build-deb.sh --distro "${{ matrix.distro }}" --out ./artifacts
+
+      - name: Stamp the distro into the filename
+        # Both matrix legs produce tempesta-xfw_<version>_amd64.deb. The files
+        # are not interchangeable (different library sonames per distro), so
+        # give them distinct names or they collide when published together.
+        run: |
+          for f in artifacts/tempesta-xfw_*_amd64.deb; do
+            base="$(basename "$f" _amd64.deb)"
+            mv "$f" "artifacts/${base}_${{ matrix.distro }}_amd64.deb"
+          done
+          ls -1 artifacts/
 
       - name: Show package metadata
         run: dpkg -I ./artifacts/tempesta-xfw_*.deb | sed -n '1,20p'
@@ -118,3 +130,27 @@ jobs:
           name: console-${{ matrix.distro }}
           path: .vm-test/**/console.log
           if-no-files-found: warn
+
+  # Workflow artifacts need a GitHub login and expire after 90 days. For
+  # anything anyone is expected to install, attach the packages to a release
+  # instead: public, permanent, and fetchable with plain curl.
+  release:
+    needs: [ build, vm-test ]
+    if: startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: tempesta-xfw-*
+          path: ./dist
+          merge-multiple: true
+
+      - name: List packages
+        run: ls -l ./dist
+
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: ./dist/*.deb
+          generate_release_notes: true
