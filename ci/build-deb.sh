@@ -33,16 +33,26 @@ esac
 SRC="$(cd "$SRC" && pwd)"
 mkdir -p "$OUT"
 
-# bpftool is easy to miss and fails silently: the Makefile redirects
-# `bpftool btf dump ... > vmlinux.h`, so without it you get an empty header and
-# ~20 bogus "unknown type name 'uint8_t'" errors that look like an include-path
-# problem. On Ubuntu it arrives via linux-tools-generic, on Debian it is its own
-# package.
+# The build needs the `fw` submodule (libtus headers). Fail here with a clear
+# message rather than deep in the compile as a missing ../fw/libtus/error.hh.
+if [ ! -f "$SRC/fw/libtus/error.hh" ]; then
+	echo "==> fw submodule missing, initialising"
+	git -C "$SRC" submodule update --init --recursive
+fi
+[ -f "$SRC/fw/libtus/error.hh" ] || {
+	echo "error: fw submodule is not checked out; run 'git submodule update --init --recursive'" >&2
+	exit 1
+}
+
 COMMON_DEPS="git curl cmake make g++ pkgconf jq clang-19 clang-tools-19 \
 libboost-all-dev flatbuffers-compiler libflatbuffers-dev libprotobuf-dev \
 libgrpc++-dev libfmt-dev libspdlog-dev libmaxminddb-dev libbpf-dev \
 libgtest-dev libxxhash-dev libbenchmark-dev xdp-tools dpkg-dev debhelper fakeroot"
 
+# bpftool is easy to miss and fails silently: the Makefile redirects
+# `bpftool btf dump ... > vmlinux.h`, so without it you get an empty header and
+# ~20 bogus "unknown type name 'uint8_t'" errors that look like an include-path
+# problem. It is packaged differently on the two distributions.
 case "$DISTRO" in
 	debian-*)  EXTRA_DEPS="bpftool" ;;
 	ubuntu-*)  EXTRA_DEPS="linux-tools-common linux-tools-generic" ;;
@@ -55,13 +65,27 @@ docker run --rm \
 	-v "$OUT":/out \
 	-e DEBIAN_FRONTEND=noninteractive \
 	-e DEPS="$COMMON_DEPS $EXTRA_DEPS" \
+	-e DISTRO="$DISTRO" \
 	"$IMAGE" bash -euo pipefail -c '
 		apt-get update -qq
 		# shellcheck disable=SC2086
 		apt-get install -y -qq $DEPS >/dev/null
 
-		command -v bpftool >/dev/null || {
-			echo "error: bpftool missing; vmlinux.h generation would silently produce an empty file" >&2
+		# On Ubuntu, /usr/sbin/bpftool from linux-tools-common is a shim that
+		# resolves to /usr/lib/linux-tools/$(uname -r)/bpftool. Inside a
+		# container uname -r reports the HOST kernel, so the shim cannot find
+		# itself and exits with "WARNING: bpftool not found for kernel ...".
+		# This is the same reason it fails on GitHub runners, whose kernel is
+		# -azure while linux-tools-generic ships the generic build.
+		# The real binary is present, so put it ahead of the shim on PATH.
+		if [ "${DISTRO%%-*}" = "ubuntu" ]; then
+			real="$(ls /usr/lib/linux-tools/*/bpftool 2>/dev/null | head -1)"
+			[ -n "$real" ] || { echo "error: no versioned bpftool under /usr/lib/linux-tools" >&2; exit 1; }
+			install -m 0755 "$real" /usr/local/bin/bpftool
+		fi
+
+		bpftool version >/dev/null 2>&1 || {
+			echo "error: bpftool is not usable; vmlinux.h generation would silently produce an empty file" >&2
 			exit 1
 		}
 
@@ -75,7 +99,7 @@ docker run --rm \
 		test -s BUILD/include/vmlinux.h || { echo "error: vmlinux.h is empty" >&2; exit 1; }
 
 		./pkg/build.sh
-		find / -maxdepth 3 -name "tempesta-xfw_*.deb" -newermt "-60 min" -exec cp {} /out/ \;
+		find / -maxdepth 3 -name "tempesta-xfw_*.deb" -newermt "-60 min" -exec cp -n {} /out/ \; 2>/dev/null || true
 		ls -l /out/*.deb
 	'
 

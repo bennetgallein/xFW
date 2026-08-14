@@ -1,0 +1,120 @@
+name: build
+
+# Two stages, because they catch different classes of failure:
+#
+#   build    - compiles and packages inside a container OF THE TARGET DISTRO.
+#              Catches build breakage and, importantly, produces a package whose
+#              dependencies are correct for that distro. A package built on
+#              Ubuntu is not installable on Debian: the gRPC and boost sonames
+#              differ (Debian uses the t64 variants).
+#
+#   vm-test  - boots that distro's cloud image under QEMU and actually loads the
+#              BPF programs. This is the stage that cannot be done in a
+#              container: a container shares the runner's kernel, so testing in
+#              one means testing GitHub's -azure kernel rather than the kernel
+#              the package is built for. Every interesting failure so far has
+#              been kernel-side (verifier rejections, XDP/TCX attach).
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - distro: ubuntu-24.04
+            kernel: "6.8"
+          - distro: debian-13
+            kernel: "6.12"
+    name: build ${{ matrix.distro }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Build package
+        run: |
+          chmod +x ci/build-deb.sh
+          ./ci/build-deb.sh --distro "${{ matrix.distro }}" --out ./artifacts
+
+      - name: Show package metadata
+        run: dpkg -I ./artifacts/tempesta-xfw_*.deb | sed -n '1,20p'
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tempesta-xfw-${{ matrix.distro }}
+          path: artifacts/*.deb
+          if-no-files-found: error
+
+  vm-test:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - distro: ubuntu-24.04
+            kernel: "6.8"
+            required: true
+          # Debian 13 ships kernel 6.12, whose BPF verifier rejects the TCP
+          # options parser that 6.8 accepts. Fixed by #70; until that merges
+          # this leg is expected to fail, so it is reported but not blocking.
+          # Flip `required` to true once #70 is in main.
+          - distro: debian-13
+            kernel: "6.12"
+            required: false
+    name: vm-test ${{ matrix.distro }} (kernel ${{ matrix.kernel }})
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install QEMU tooling
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq qemu-system-x86 qemu-utils genisoimage
+
+      - name: Report virtualisation support
+        run: |
+          if [ -r /dev/kvm ] && [ -w /dev/kvm ]; then
+            echo "KVM available"
+          else
+            echo "KVM unavailable - falling back to TCG emulation (slower but works)"
+          fi
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: tempesta-xfw-${{ matrix.distro }}
+          path: ./artifacts
+
+      - name: Load-test on the ${{ matrix.distro }} kernel
+        id: vmtest
+        continue-on-error: ${{ !matrix.required }}
+        run: |
+          chmod +x ci/vm-test.sh ci/guest-test.sh
+          ./ci/vm-test.sh \
+            --deb "$(ls ./artifacts/tempesta-xfw_*.deb | head -1)" \
+            --distro "${{ matrix.distro }}" \
+            --rules examples/xfw-http-rules.conf
+
+      - name: Note non-blocking failure
+        if: steps.vmtest.outcome == 'failure' && !matrix.required
+        run: |
+          echo "::warning title=vm-test ${{ matrix.distro }}::Load test failed on kernel ${{ matrix.kernel }}. This leg is currently non-blocking; see the console log artifact."
+
+      # The console log is the only place the verifier output survives, and it
+      # is what you need to tell "program too large" from "invalid
+      # variable-offset read" from an attach failure.
+      - name: Upload VM console log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: console-${{ matrix.distro }}
+          path: .vm-test/**/console.log
+          if-no-files-found: warn
