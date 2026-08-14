@@ -7,17 +7,15 @@ Build-Depends: debhelper-compat (= 13)
 Package: tempesta-xfw
 Architecture: amd64
 Depends:
-    linux-image-generic (>= 6.8~),
-    libboost-program-options-dev,
-    flatbuffers-compiler,
-    libflatbuffers-dev,
-    libprotobuf-dev,
-    libgrpc++-dev,
-    linux-tools-common ,
-    libspdlog-dev,
-    libmaxminddb-dev,
-    libbpf-dev,
-    libbpf-tools,
-    libgtest-dev,
-    xdp-tools
+    ${shlibs:Depends},
+    ${misc:Depends},
+    xdp-tools,
+    bpftool,
+    jq,
+    iproute2,
+    procps
 Description: eBPF based comprehensive DDoS and bot protection network filter.
+ ${shlibs:Depends} covers the runtime shared libraries (boost, libbpf,
+ flatbuffers, protobuf, grpc++, fmt, spdlog, maxminddb) as computed by
+ dh_shlibdeps from the actual linked binaries; the remaining entries are
+ external tools invoked by xfwctl/tfw rather than linked libraries.
