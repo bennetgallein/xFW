@@ -205,10 +205,16 @@ typedef struct {
  * The parsing buffer is a bit larger than the options area, so the verifier
  * can prove in-bounds access for all option value reads knowing only that
  * the option offset is less than TCP_OPTS_MAX: the largest access is a 4-byte
- * timestamp value read at offset 39 (kind) + 2 (option header) = 45. Use 48
- * as the smallest 8-byte alignment.
+ * timestamp value read at offset 39 (kind) + 2 (option header) = 45. Round up
+ * to the next power of two: the callback below is verified once for all
+ * bpf_loop() iterations, so the verifier widens the tracked range of the
+ * options offset instead of using the exact per-iteration bound, and only a
+ * bitwise AND against a power-of-two-minus-1 mask gives it a tight enough
+ * bound to prove in-bounds variable-offset stack reads (this matters on
+ * kernel 6.12+, whose verifier rejects the wider range that 6.8 accepted).
  */
-#define TCP_OPTS_BUF_SZ		48
+#define TCP_OPTS_BUF_SZ		64
+#define TCP_OPTS_BUF_MASK	(TCP_OPTS_BUF_SZ - 1)
 
 typedef struct {
 	uint8_t			buf[TCP_OPTS_BUF_SZ];
@@ -245,7 +251,7 @@ tcp_parse_one_opt(uint64_t index, void *cb_data)
 	}
 
 	/* The first byte is the kind of the option. */
-	const uint8_t kind = c->buf[off];
+	const uint8_t kind = c->buf[off & TCP_OPTS_BUF_MASK];
 
 	if (kind == TCPOPT_EOL) {
 		/*
@@ -270,7 +276,7 @@ tcp_parse_one_opt(uint64_t index, void *cb_data)
 	if (unlikely(off + 2 > opt_len))
 		goto bad_opt;
 
-	const uint64_t len = c->buf[off + 1];
+	const uint64_t len = c->buf[(off + 1) & TCP_OPTS_BUF_MASK];
 	if (unlikely(len < 2 || off + len > opt_len))
 		goto bad_opt;
 
@@ -279,7 +285,7 @@ tcp_parse_one_opt(uint64_t index, void *cb_data)
 		/* RFC 7323 2.2: kind, len=3, 1 byte val. */
 		if (unlikely(len != TCPOPT_WSCALE_SZ))
 			goto bad_opt;
-		const uint8_t ws = c->buf[off + 2];
+		const uint8_t ws = c->buf[(off + 2) & TCP_OPTS_BUF_MASK];
 		/* RFC 7323 2.3: values above 14 are capped to 14. */
 		c->opts->wscale = ws <= TCPOPT_WSCALE_MAX
 				  ? ws : TCPOPT_WSCALE_MAX;
@@ -300,7 +306,7 @@ tcp_parse_one_opt(uint64_t index, void *cb_data)
 			goto bad_opt;
 		/* RFC 7323 4.3: ignore duplicate timestamp options. */
 		if (likely(!c->opts->ts))
-			c->opts->ts = get_unaligned((__be32 *)&c->buf[off + 2]);
+			c->opts->ts = get_unaligned((__be32 *)&c->buf[(off + 2) & TCP_OPTS_BUF_MASK]);
 		break;
 	}
 

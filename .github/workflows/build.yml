@@ -1,0 +1,130 @@
+name: Build
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  build:
+    name: Build (${{ matrix.name }})
+    runs-on: ${{ matrix.runs_on }}
+    container: ${{ matrix.container }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Ubuntu 24.04
+            runs_on: ubuntu-24.04
+            container: ""
+            sudo: sudo
+            # GitHub-hosted runners run a custom kernel flavor (e.g. -azure),
+            # so the linux-tools-generic meta-package doesn't match it; the
+            # exact per-kernel package always does.
+            bpf_pkgs: 'linux-tools-common "linux-tools-$(uname -r)" "linux-cloud-tools-$(uname -r)"'
+          - name: Debian 12
+            runs_on: ubuntu-latest
+            container:
+              image: debian:12
+              # Loading BPF programs (bpf() syscall) needs CAP_SYS_ADMIN/CAP_BPF,
+              # which default container capabilities don't grant.
+              options: --privileged
+            sudo: ""
+            bpf_pkgs: bpftool
+          - name: Debian 13
+            runs_on: ubuntu-latest
+            container:
+              image: debian:13
+              options: --privileged
+            sudo: ""
+            bpf_pkgs: bpftool
+    steps:
+      - name: Install git (container images lack it; harmless no-op on the native runner)
+        run: |
+          ${{ matrix.sudo }} apt-get update
+          ${{ matrix.sudo }} apt-get install -y --no-install-recommends git ca-certificates
+
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          submodules: false
+
+      - name: Mark workspace as a safe git directory
+        # actions/checkout registers this under a temporarily-overridden
+        # $HOME for its own internal git calls; in container jobs that
+        # registration doesn't reliably carry over to the next step's shell,
+        # so later git commands can fail against the very repo it just
+        # checked out. Register it again ourselves to be sure.
+        run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+
+      - name: Checkout submodules over HTTPS
+        run: |
+          git config submodule.fw.url https://github.com/tempesta-tech/tempesta.git
+          git submodule update --init --recursive
+
+      - name: Install build dependencies
+        run: |
+          ${{ matrix.sudo }} apt-get update
+          ${{ matrix.sudo }} apt-get install -y --no-install-recommends curl cmake make g++ pkgconf jq xdp-tools \
+              clang-19 clang-tools-19 clang-tidy-19 clang-format-19 \
+              libboost-all-dev flatbuffers-compiler libflatbuffers-dev \
+              libprotobuf-dev libgrpc++-dev libfmt-dev libspdlog-dev \
+              libmaxminddb-dev libbpf-dev libbpf-tools libgtest-dev \
+              libxxhash-dev libbenchmark-dev debhelper dpkg-dev fakeroot \
+              ${{ matrix.bpf_pkgs }}
+
+      - name: Work around Ubuntu's kernel-flavor bpftool dispatcher bug
+        # linux-tools-common's /usr/sbin/bpftool is a dispatcher that looks
+        # for a per-kernel binary keyed by the exact `uname -r` string; on
+        # GitHub's Azure-flavored runner kernels that lookup doesn't match
+        # how linux-tools-$(uname -r) actually lays out its files, so the
+        # dispatcher reports "bpftool not found" even though it is. Find
+        # whatever binary really got installed and put it ahead on PATH.
+        if: matrix.name == 'Ubuntu 24.04'
+        run: |
+          real_bpftool=""
+          for d in /usr/lib/linux-tools-*; do
+            if [ -x "$d/bpftool" ]; then
+              real_bpftool="$d/bpftool"
+              break
+            fi
+          done
+          if [ -z "$real_bpftool" ]; then
+            echo "error: linux-tools-$(uname -r) did not install a usable bpftool binary" >&2
+            exit 1
+          fi
+          echo "Using $real_bpftool"
+          sudo ln -sf "$real_bpftool" /usr/local/bin/bpftool
+          echo "/usr/local/bin" >> "$GITHUB_PATH"
+
+      - name: Build
+        run: make -j"$(nproc)"
+
+      - name: Run unit tests
+        run: make test
+
+      - name: Verify BPF programs pass the verifier
+        run: |
+          ulimit -l unlimited || true
+          for obj in bpf/BUILD/xdp.o bpf/BUILD/tc.o; do
+            echo "== Loading $obj =="
+            pin="/sys/fs/bpf/ci_$(basename "$obj" .o)"
+            ${{ matrix.sudo }} bpftool prog load "$obj" "$pin"
+            ${{ matrix.sudo }} bpftool prog show pinned "$pin"
+            ${{ matrix.sudo }} rm -f "$pin"
+          done
+
+      - name: Build Debian package
+        run: ./pkg/build.sh
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: xfw-${{ matrix.name }}
+          path: |
+            tempesta-xfw*.deb
+            BUILD/bin
+            BUILD/sbin
+            bpf/BUILD/*.o
+          if-no-files-found: warn
