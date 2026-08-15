@@ -108,6 +108,11 @@ jobs:
       - name: Load-test on the ${{ matrix.distro }} kernel
         id: vmtest
         continue-on-error: ${{ !matrix.required }}
+        # Not the script default of .vm-test: upload-artifact@v4 skips hidden
+        # files, so a dot-directory silently uploads nothing and the console
+        # log is exactly what you need when a load test fails.
+        env:
+          XFW_VM_WORKDIR: ${{ github.workspace }}/vm-test-out
         run: |
           chmod +x ci/vm-test.sh ci/guest-test.sh
           ./ci/vm-test.sh \
@@ -128,7 +133,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: console-${{ matrix.distro }}
-          path: .vm-test/**/console.log
+          path: vm-test-out/**/console.log
           if-no-files-found: warn
 
   # Workflow artifacts need a GitHub login and expire after 90 days. For
